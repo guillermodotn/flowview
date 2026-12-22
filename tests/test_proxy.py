@@ -302,7 +302,7 @@ class TestTraceSort:
 
         assert len(trace.steps) == 1
         step = trace.steps[0]
-        assert step.step_name == "sort(price)"
+        assert step.step_name == "sort(price desc)"
         assert step.row_count == 5  # same row count
         assert step.col_count == 5  # same col count
 
@@ -363,7 +363,7 @@ class TestChaining:
         assert len(trace.steps) == 3
         assert "filter(" in trace.steps[0].step_name
         assert trace.steps[1].step_name == "with_columns(revenue)"
-        assert trace.steps[2].step_name == "sort(revenue)"
+        assert trace.steps[2].step_name == "sort(revenue desc)"
 
     def test_chain_preserves_data(self, traced: TracedDataFrame):
         result = traced.filter(pl.col("status") == "active").select("status", "price")
@@ -702,5 +702,133 @@ class TestMixedPipeAndMethodChain:
         assert len(trace.steps) == 4
         assert "filter(" in trace.steps[0].step_name
         assert trace.steps[1].step_name == "add_revenue"
-        assert trace.steps[2].step_name == "sort(revenue)"
+        assert trace.steps[2].step_name == "sort(revenue desc)"
         assert trace.steps[3].step_name == "head(2)"
+
+
+# ------------------------------------------------------------------
+# GroupBy variants (polars 1.x)
+# ------------------------------------------------------------------
+
+
+class TestGroupByVariants:
+    def test_shortcut_method_is_traced(self, traced: TracedDataFrame):
+        """Shortcuts such as .len() delegate to the patched .agg()."""
+        result = traced.group_by("category").len()
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "group_by(category).agg(len)"
+
+    def test_having_keeps_tracing(self, traced: TracedDataFrame):
+        """polars 1.x .having() returns a new GroupBy — it must stay patched."""
+        result = (
+            traced.group_by("category").having(pl.len() > 1).agg(pl.col("price").sum())
+        )
+        trace = _get_trace(result)
+
+        assert len(trace.steps) == 1
+        assert trace.steps[0].step_name.startswith("group_by(category).having(")
+        assert trace.steps[0].step_name.endswith(".agg(price)")
+
+    def test_groupby_head_is_traced(self, traced: TracedDataFrame):
+        """.head() bypasses .agg() internally, so it is patched separately."""
+        result = traced.group_by("category").head(1)
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "group_by(category).head(1)"
+        assert step.row_count == 2
+
+    def test_groupby_map_groups_is_traced(self, traced: TracedDataFrame):
+        def take_first(group: pl.DataFrame) -> pl.DataFrame:
+            return group.head(1)
+
+        result = traced.group_by("category").map_groups(take_first)
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "group_by(category).map_groups(take_first)"
+
+    def test_named_group_key(self, traced: TracedDataFrame):
+        result = traced.group_by(bucket=pl.col("category")).agg(
+            pl.col("price").sum().alias("total")
+        )
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "group_by(bucket).agg(total)"
+
+    def test_rolling_is_traced(self, traced: TracedDataFrame):
+        result = (
+            traced.sort("id")
+            .rolling(index_column="id", period="2i")
+            .agg(pl.col("price").sum().alias("rolling_total"))
+        )
+        trace = _get_trace(result)
+        assert trace.steps[-1].step_name == "rolling(id).agg(rolling_total)"
+
+
+# ------------------------------------------------------------------
+# Modern polars methods
+# ------------------------------------------------------------------
+
+
+class TestModernMethods:
+    def test_unpivot(self, traced: TracedDataFrame):
+        result = traced.unpivot(on=["price", "quantity"], index="id")
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "unpivot(on=price, quantity, index=id)"
+
+    def test_pivot(self, traced: TracedDataFrame):
+        result = traced.pivot(
+            on="category", index="status", values="price", aggregate_function="sum"
+        )
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "pivot(on=category, index=status, values=price)"
+
+    def test_with_row_index(self, traced: TracedDataFrame):
+        result = traced.with_row_index("idx")
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "with_row_index(idx)"
+
+    def test_explode(self, traced: TracedDataFrame):
+        result = traced.select("id").with_columns(
+            pl.col("id").reshape((-1, 1)).alias("tags")
+        )
+        exploded = result.explode("tags")
+        step = _get_trace(exploded).steps[-1]
+        assert step.step_name == "explode(tags)"
+
+    def test_cast(self, traced: TracedDataFrame):
+        result = traced.cast({"quantity": pl.Float64})
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "cast(quantity->Float64)"
+
+    def test_top_k(self, traced: TracedDataFrame):
+        result = traced.top_k(2, by="price")
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "top_k(2, by=price)"
+
+    def test_join_with_positional_args(self, traced: TracedDataFrame):
+        other = pl.DataFrame({"id": [1, 2], "extra": ["x", "y"]})
+        result = traced.join(other, "id", "left")
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "join(on=id, how=left)"
+
+    def test_sql(self, traced: TracedDataFrame):
+        result = traced.sql("SELECT id, price FROM self")
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "sql(SELECT id, price FROM self)"
+
+    def test_join_where(self, traced: TracedDataFrame):
+        other = pl.DataFrame({"min_price": [25.0]})
+        result = traced.join_where(other, pl.col("price") > pl.col("min_price"))
+        step = _get_trace(result).steps[0]
+        assert step.step_name == 'join_where((col("price")) > (col("min_price")))'
+        assert step.row_count == 3
+
+    def test_remove(self, traced: TracedDataFrame):
+        result = traced.remove(pl.col("status") == "cancelled")
+        step = _get_trace(result).steps[0]
+        assert step.step_name == 'remove((col("status")) == ("cancelled"))'
+        assert step.row_count == 4
+
+    def test_having_shows_predicate(self, traced: TracedDataFrame):
+        result = (
+            traced.group_by("category").having(pl.len() > 2).agg(pl.col("price").sum())
+        )
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "group_by(category).having((len()) > (2)).agg(price)"
