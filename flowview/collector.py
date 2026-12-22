@@ -13,12 +13,12 @@ def capture_snapshot(
     execution_time_ms: float = 0.0,
     sample_rows: int = 5,
     previous: StepSnapshot | None = None,
+    lazy: bool = False,
 ) -> StepSnapshot:
     """Capture the current state of a DataFrame as a StepSnapshot."""
-    schema = {col: str(dtype) for col, dtype in zip(df.columns, df.dtypes, strict=True)}
+    schema = {col: str(dtype) for col, dtype in df.schema.items()}
     sample = df.head(sample_rows)
-    row_count = df.shape[0]
-    col_count = df.shape[1]
+    row_count, col_count = df.shape
 
     row_diff = None
     schema_diff = None
@@ -35,7 +35,29 @@ def capture_snapshot(
         execution_time_ms=execution_time_ms,
         row_diff=row_diff,
         schema_diff=schema_diff,
+        null_counts=count_nulls(df),
+        estimated_size_bytes=estimated_size(df),
+        lazy=lazy,
     )
+
+
+def count_nulls(df: pl.DataFrame) -> dict[str, int]:
+    """Return ``{column: null_count}`` for every column with at least one null."""
+    try:
+        counts = df.null_count().row(0)
+    except Exception:
+        return {}
+    return {
+        col: int(count) for col, count in zip(df.columns, counts, strict=True) if count
+    }
+
+
+def estimated_size(df: pl.DataFrame) -> int:
+    """Return the estimated in-memory size of *df* in bytes."""
+    try:
+        return int(df.estimated_size("b"))
+    except Exception:
+        return 0
 
 
 def compute_schema_diff(
