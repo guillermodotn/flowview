@@ -1,12 +1,12 @@
 [project]
 name = "flowview"
 dynamic = ["version"]
-description = "Visual data pipeline debugger for Polars — stop print-debugging your pipelines"
+description = "Visual debugger for Polars DataFrames — stop print-debugging your data"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "guillermodotn" }]
-keywords = ["polars", "debugging", "data-pipeline", "visualization", "terminal"]
+keywords = ["polars", "debugging", "dataframe", "visualization", "terminal"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -22,7 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "polars>=0.20.0",
+    "polars>=1.0.0",
     "rich>=13.0.0",
 ]
 
