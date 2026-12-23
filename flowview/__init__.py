@@ -1,6 +1,6 @@
-"""flowview — Visual data pipeline debugger for Polars.
+"""flowview — Visual debugger for Polars DataFrames.
 
-Stop print-debugging your pipelines.
+Stop print-debugging your data transformations.
 
 Usage:
     import flowview as fv
@@ -15,19 +15,41 @@ Usage:
               .agg(...)
         )
 
-    # .pipe() chains (also supported):
+    # .pipe() chains and LazyFrames are supported too:
     @fv.trace
     def process(df):
-        return df.pipe(clean).pipe(transform).pipe(aggregate)
+        return df.lazy().pipe(clean).collect()
 
     # With options:
     @fv.trace(sample_rows=3, show_schema=True)
     def process(df):
         ...
+
+    # Programmatic access instead of printing:
+    @fv.record
+    def process(df):
+        ...
+
+    result, trace = process(df)
 """
 
 from flowview._version import __version__
-from flowview.proxy import unwrap
-from flowview.tracer import trace
+from flowview.models import SchemaDiff, StepSnapshot, Trace
+from flowview.proxy import TracedDataFrame, TracedLazyFrame, unwrap
+from flowview.tracer import disable, disabled, enable, is_enabled, record, trace
 
-__all__ = ["__version__", "trace", "unwrap"]
+__all__ = [
+    "SchemaDiff",
+    "StepSnapshot",
+    "Trace",
+    "TracedDataFrame",
+    "TracedLazyFrame",
+    "__version__",
+    "disable",
+    "disabled",
+    "enable",
+    "is_enabled",
+    "record",
+    "trace",
+    "unwrap",
+]
