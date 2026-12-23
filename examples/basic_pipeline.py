@@ -1,4 +1,4 @@
-"""Basic example: tracing a Polars pipeline with flowview."""
+"""Basic example: tracing Polars transformations with flowview."""
 
 import polars as pl
 
@@ -6,33 +6,23 @@ import flowview as fv
 
 
 def clean_names(df: pl.DataFrame) -> pl.DataFrame:
-    """Normalize column names to lowercase."""
+    """Normalize column names to lowercase — reused via .pipe()."""
     return df.rename({col: col.lower().replace(" ", "_") for col in df.columns})
-
-
-def filter_active(df: pl.DataFrame) -> pl.DataFrame:
-    """Keep only active records."""
-    return df.filter(pl.col("status") == "active")
-
-
-def add_revenue(df: pl.DataFrame) -> pl.DataFrame:
-    """Calculate revenue from price and quantity."""
-    return df.with_columns((pl.col("price") * pl.col("quantity")).alias("revenue"))
-
-
-def top_categories(df: pl.DataFrame) -> pl.DataFrame:
-    """Aggregate revenue by category."""
-    return df.group_by("category").agg(
-        pl.col("revenue").sum().alias("total_revenue"),
-        pl.col("revenue").count().alias("order_count"),
-    )
 
 
 @fv.trace
 def process_sales(df: pl.DataFrame) -> pl.DataFrame:
-    """Full sales processing pipeline."""
+    """Sales processing: a method chain with one reusable .pipe() step."""
     return (
-        df.pipe(clean_names).pipe(filter_active).pipe(add_revenue).pipe(top_categories)
+        df.pipe(clean_names)
+        .filter(pl.col("status") == "active")
+        .with_columns((pl.col("price") * pl.col("quantity")).alias("revenue"))
+        .group_by("category")
+        .agg(
+            pl.col("revenue").sum().alias("total_revenue"),
+            pl.len().alias("order_count"),
+        )
+        .sort("total_revenue", descending=True)
     )
 
 
