@@ -43,7 +43,7 @@ class TestLazyProxyBasics:
 
     def test_attribute_assignment_blocked(self, traced: TracedDataFrame):
         with pytest.raises(AttributeError):
-            traced.lazy()._lf = "broken"
+            traced.lazy()._frame = "broken"
 
     def test_non_frame_results_pass_through(self, traced: TracedDataFrame):
         schema = traced.lazy().collect_schema()
@@ -72,6 +72,10 @@ class TestLazyCollect:
     def test_collect_without_operations(self, traced: TracedDataFrame):
         result = traced.lazy().collect()
         assert _trace_of(result).steps[0].step_name == "collect"
+
+    def test_concat_accepts_lazy_proxies(self, traced: TracedDataFrame):
+        result = pl.concat([traced.lazy(), traced.lazy()]).collect()
+        assert result.shape == (10, 2)
 
     def test_collect_returns_traced_dataframe(self, traced: TracedDataFrame):
         result = traced.lazy().collect()

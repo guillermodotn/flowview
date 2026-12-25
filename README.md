@@ -188,7 +188,7 @@ There is no monkey-patching and no global state. Each decorated call is fully is
 - **Lazy timings** are only meaningful for the `collect()` step; the optimizer rewrites the plan, so intermediate `lazy_steps` entries show no timing.
 - **IDE autocomplete** may not show DataFrame methods inside the decorated function body.
 - **`type(df)`** returns `TracedDataFrame` inside the decorated function. `isinstance(df, pl.DataFrame)` works correctly.
-- **Functions checking `type()`** (notably `pl.concat`) reject the proxy — call `fv.unwrap(df)` first.
+- **Code that extracts the raw Rust handle** (for example, passing `df._df` to low-level APIs) still needs `fv.unwrap(df)` first. Standard helpers such as `pl.concat`, `vstack`, and `equals` work with the proxy directly.
 - **Only the first DataFrame argument** is wrapped when a function takes multiple DataFrames.
 
 ## Requirements

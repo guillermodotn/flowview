@@ -113,7 +113,7 @@ def _build_hooks(
 
     def _finish(result: Any, current_trace: Trace, elapsed_ms: float) -> Any:
         current_trace.total_time_ms = elapsed_ms
-        result = unwrap(result)
+        result = _unwrap_result(result)
 
         if render:
             try:
@@ -346,6 +346,19 @@ def record(
     if fn is not None:
         return decorator(fn)
     return decorator
+
+
+def _unwrap_result(result: Any) -> Any:
+    """Strip flowview proxies from a return value, including containers."""
+    if isinstance(result, (TracedDataFrame, TracedLazyFrame)):
+        return unwrap(result)
+    if isinstance(result, tuple):
+        return tuple(_unwrap_result(item) for item in result)
+    if isinstance(result, list):
+        return [_unwrap_result(item) for item in result]
+    if isinstance(result, dict):
+        return {key: _unwrap_result(value) for key, value in result.items()}
+    return result
 
 
 def _find_frame_arg(

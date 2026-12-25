@@ -60,8 +60,10 @@ class StepSnapshot:
     row_count: int
     col_count: int
     schema: dict[str, str]  # col_name -> dtype string
-    sample: pl.DataFrame  # first N rows
-    execution_time_ms: float
+    # Excluded from __eq__: comparing DataFrames returns an expression, so
+    # ``s1 == s2`` would raise "the truth value of a DataFrame is ambiguous".
+    sample: pl.DataFrame = field(compare=False)  # first N rows
+    execution_time_ms: float = 0.0
     row_diff: int | None = None  # vs previous step (negative = rows removed)
     schema_diff: SchemaDiff | None = None
     null_counts: dict[str, int] = field(default_factory=dict)

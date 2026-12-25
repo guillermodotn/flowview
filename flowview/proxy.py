@@ -64,7 +64,9 @@ class TracedDataFrame:
         sample_rows: int = 5,
         lazy_steps: bool = False,
     ) -> None:
-        object.__setattr__(self, "_df", df)
+        # Do not name this ``_df``: Polars stores its Rust handle there, so
+        # shadowing it makes pl.concat/vstack/equals reject the proxy.
+        object.__setattr__(self, "_frame", df)
         object.__setattr__(self, "_trace", trace)
         object.__setattr__(self, "_sample_rows", sample_rows)
         object.__setattr__(self, "_lazy_steps", lazy_steps)
@@ -90,29 +92,34 @@ class TracedDataFrame:
     # ------------------------------------------------------------------
 
     def __repr__(self) -> str:
-        return repr(self._df)
+        return repr(self._frame)
 
     def __str__(self) -> str:
-        return str(self._df)
+        return str(self._frame)
 
     def __len__(self) -> int:
-        return len(self._df)
+        return len(self._frame)
+
+    def __bool__(self) -> bool:
+        # Match Polars: ``bool(df)`` is ambiguous and must raise, so traced
+        # and untraced code behave identically.
+        return bool(self._frame)
 
     def __iter__(self) -> Any:
-        return iter(self._df)
+        return iter(self._frame)
 
     def __contains__(self, item: Any) -> bool:
-        return item in self._df
+        return item in self._frame
 
     def __getitem__(self, key: Any) -> Any:
-        return self._df[key]
+        return self._frame[key]
 
     # ------------------------------------------------------------------
     # Core interception
     # ------------------------------------------------------------------
 
     def __getattr__(self, name: str) -> Any:
-        attr = getattr(self._df, name)
+        attr = getattr(self._frame, name)
 
         if not callable(attr):
             return attr
@@ -185,7 +192,7 @@ class TracedDataFrame:
             clean_args, clean_kwargs = _clean_call_args(args, kwargs)
 
             start = time.perf_counter()
-            result = function(proxy._df, *clean_args, **clean_kwargs)
+            result = function(proxy._frame, *clean_args, **clean_kwargs)
             elapsed_ms = (time.perf_counter() - start) * 1000
 
             return proxy._wrap_result(result, step_name, step_name, elapsed_ms)
@@ -233,7 +240,7 @@ class TracedLazyFrame:
         lazy_steps: bool = False,
         pending: tuple[_LazyOp, ...] = (),
     ) -> None:
-        object.__setattr__(self, "_lf", lf)
+        object.__setattr__(self, "_frame", lf)
         object.__setattr__(self, "_trace", trace)
         object.__setattr__(self, "_sample_rows", sample_rows)
         object.__setattr__(self, "_lazy_steps", lazy_steps)
@@ -251,13 +258,13 @@ class TracedLazyFrame:
         )
 
     def __repr__(self) -> str:
-        return repr(self._lf)
+        return repr(self._frame)
 
     def __str__(self) -> str:
-        return str(self._lf)
+        return str(self._frame)
 
     def __getattr__(self, name: str) -> Any:
-        attr = getattr(self._lf, name)
+        attr = getattr(self._frame, name)
 
         if not callable(attr):
             return attr
@@ -356,7 +363,7 @@ class TracedLazyFrame:
             clean_args, clean_kwargs = _clean_call_args(args, kwargs)
 
             start = time.perf_counter()
-            result = function(proxy._lf, *clean_args, **clean_kwargs)
+            result = function(proxy._frame, *clean_args, **clean_kwargs)
             elapsed_ms = (time.perf_counter() - start) * 1000
 
             return proxy._wrap_result(result, step_name, step_name, elapsed_ms)
@@ -389,9 +396,9 @@ def unwrap(obj: Any) -> Any:
     instead of using ``isinstance()``, e.g. ``pl.concat([fv.unwrap(df)])``.
     """
     if type(obj) is TracedDataFrame:
-        return object.__getattribute__(obj, "_df")
+        return object.__getattribute__(obj, "_frame")
     if type(obj) is TracedLazyFrame:
-        return object.__getattribute__(obj, "_lf")
+        return object.__getattribute__(obj, "_frame")
     return obj
 
 

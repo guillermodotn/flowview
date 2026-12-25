@@ -127,6 +127,36 @@ class TestUnwrap:
 
 
 # ------------------------------------------------------------------
+# Interoperability with real Polars frames
+# ------------------------------------------------------------------
+
+
+class TestPolarsInterop:
+    def test_concat_accepts_proxies(self, traced: TracedDataFrame):
+        result = pl.concat([traced.select("id"), traced.select("id")])
+        assert result.shape == (10, 1)
+
+    def test_vstack_accepts_proxy(
+        self, traced: TracedDataFrame, sample_df: pl.DataFrame
+    ):
+        result = sample_df.select("id").vstack(traced.select("id"))
+        assert result.height == 10
+
+    def test_equals_accepts_proxy(
+        self, traced: TracedDataFrame, sample_df: pl.DataFrame
+    ):
+        assert sample_df.select("id").equals(traced.select("id"))
+
+    def test_join_accepts_proxy(self, traced: TracedDataFrame, sample_df: pl.DataFrame):
+        result = sample_df.select("id").join(traced.select("id"), on="id")
+        assert result.height == 5
+
+    def test_bool_matches_polars(self, traced: TracedDataFrame):
+        with pytest.raises(TypeError, match="ambiguous"):
+            bool(traced)
+
+
+# ------------------------------------------------------------------
 # __setattr__ guard
 # ------------------------------------------------------------------
 
@@ -138,12 +168,12 @@ class TestSetAttrGuard:
 
     def test_setattr_internal_raises(self, traced: TracedDataFrame):
         with pytest.raises(AttributeError, match="does not support"):
-            traced._df = "broken"
+            traced._frame = "broken"
 
     def test_init_still_works(self, sample_df: pl.DataFrame):
         """__init__ uses object.__setattr__ so construction still works."""
         proxy = TracedDataFrame(sample_df, PipelineTrace(function_name="t"), 5)
-        assert proxy._df is sample_df
+        assert proxy._frame is sample_df
 
 
 # ------------------------------------------------------------------
@@ -169,7 +199,7 @@ class TestTraceFilter:
         from flowview.collector import capture_snapshot
 
         trace.input_snapshot = capture_snapshot(
-            object.__getattribute__(traced, "_df"),
+            object.__getattribute__(traced, "_frame"),
             step_name="input",
             sample_rows=3,
         )
@@ -206,7 +236,7 @@ class TestTraceWithColumns:
         from flowview.collector import capture_snapshot
 
         trace.input_snapshot = capture_snapshot(
-            object.__getattribute__(traced, "_df"),
+            object.__getattribute__(traced, "_frame"),
             step_name="input",
             sample_rows=3,
         )
@@ -379,7 +409,7 @@ class TestChaining:
         from flowview.collector import capture_snapshot
 
         trace.input_snapshot = capture_snapshot(
-            object.__getattribute__(traced, "_df"),
+            object.__getattribute__(traced, "_frame"),
             step_name="input",
             sample_rows=3,
         )

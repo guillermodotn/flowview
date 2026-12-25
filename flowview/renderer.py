@@ -73,7 +73,8 @@ def render_trace(
     empty = trace.empty_steps
     if empty:
         first_empty = empty[0]
-        first_idx = trace.steps.index(first_empty)
+        # Identity scan: StepSnapshot.__eq__ cannot compare DataFrame samples.
+        first_idx = next(i for i, step in enumerate(trace.steps) if step is first_empty)
         subsequent = trace.steps[first_idx + 1 :]
         step_label = escape(first_empty.step_name)
         if subsequent and all(s.is_empty for s in subsequent):

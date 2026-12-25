@@ -290,6 +290,40 @@ class TestTraceModel:
         assert step.total_nulls == 1
         assert step.estimated_size_bytes > 0
 
+    def test_snapshots_with_same_scalars_are_equal(self):
+        from flowview.models import StepSnapshot
+
+        def make() -> StepSnapshot:
+            return StepSnapshot(
+                step_name="head(1)",
+                row_count=1,
+                col_count=1,
+                schema={"a": "Int64"},
+                sample=pl.DataFrame({"a": [1]}),
+                execution_time_ms=0.1,
+            )
+
+        assert make() == make()
+        assert make() in [make()]
+
+    def test_returning_frame_containers_unwraps(self, sample_df: pl.DataFrame):
+        @fv.record
+        def pipeline(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
+            return df.filter(pl.col("value") > 2), df.filter(pl.col("value") <= 2)
+
+        (big, small), _ = pipeline(sample_df)
+        assert type(big) is pl.DataFrame
+        assert type(small) is pl.DataFrame
+        assert (big.height, small.height) == (2, 2)
+
+        @fv.record
+        def dict_pipeline(df: pl.DataFrame) -> dict[str, pl.DataFrame]:
+            return {"all": df.head(3)}
+
+        mapping, _ = dict_pipeline(sample_df)
+        assert type(mapping["all"]) is pl.DataFrame
+        assert mapping["all"].height == 3
+
     def test_to_dict_is_json_serialisable(self, sample_df: pl.DataFrame):
         import json
 
