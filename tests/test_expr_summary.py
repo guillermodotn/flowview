@@ -1,9 +1,9 @@
-"""Tests for expression summarizer functions in flowview.proxy."""
+"""Tests for expression summarizer functions in flowview.summarizer."""
 
 import polars as pl
 import polars.selectors as cs
 
-from flowview.proxy import (
+from flowview.summarizer import (
     _expr_output_names,
     _safe_repr,
     _summarize_groupby,

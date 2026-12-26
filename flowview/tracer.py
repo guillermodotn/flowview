@@ -7,10 +7,10 @@ import inspect
 import os
 import time
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, TypeVar, overload
+from typing import Any, ParamSpec, Protocol, TypeVar, overload
 
 import polars as pl
 
@@ -19,7 +19,31 @@ from flowview.models import Trace
 from flowview.proxy import TracedDataFrame, TracedLazyFrame, unwrap
 from flowview.renderer import render_trace
 
-F = TypeVar("F", bound=Callable[..., Any])
+P = ParamSpec("P")
+R = TypeVar("R")
+R_co = TypeVar("R_co", covariant=True)
+
+
+class TracedCallable(Protocol[P, R_co]):
+    """A traced function that also exposes its most recent trace."""
+
+    last_trace: Trace | None
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R_co: ...
+
+
+class _RecordDecorator(Protocol):
+    """Overloaded decorator returned by ``@record(...)``."""
+
+    # Async must be listed first; mypy sees the sync overload as overlapping.
+    @overload
+    def __call__(  # type: ignore[overload-overlap]
+        self, fn: Callable[P, Awaitable[R]]
+    ) -> Callable[P, Awaitable[tuple[R, Trace]]]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, R]) -> Callable[P, tuple[R, Trace]]: ...
+
 
 #: Environment variable that turns tracing off process-wide.
 DISABLE_ENV_VAR = "FLOWVIEW_DISABLE"
@@ -141,7 +165,7 @@ def _build_hooks(
 
 
 @overload
-def trace(fn: F) -> F: ...
+def trace(fn: Callable[P, R]) -> TracedCallable[P, R]: ...
 
 
 @overload
@@ -156,11 +180,11 @@ def trace(
     enabled: bool = True,
     render: bool = True,
     on_trace: Callable[[Trace], None] | None = None,
-) -> Callable[[F], F]: ...
+) -> Callable[[Callable[P, R]], TracedCallable[P, R]]: ...
 
 
 def trace(
-    fn: F | None = None,
+    fn: Callable[..., Any] | None = None,
     *,
     sample_rows: int = 5,
     show_sample: bool = True,
@@ -171,7 +195,7 @@ def trace(
     enabled: bool = True,
     render: bool = True,
     on_trace: Callable[[Trace], None] | None = None,
-) -> F | Callable[[F], F]:
+) -> Any:
     """Decorator that traces the Polars operations inside a function.
 
     Can be used with or without arguments:
@@ -201,7 +225,7 @@ def trace(
             custom rendering.
     """
 
-    def decorator(func: F) -> F:
+    def decorator(func: Callable[P, R]) -> Any:
         _setup, _finish = _build_hooks(
             func,
             sample_rows=sample_rows,
@@ -229,7 +253,7 @@ def trace(
                 return _finish(result, current_trace, elapsed_ms)
 
             async_wrapper.last_trace = None  # type: ignore[attr-defined]
-            return async_wrapper  # type: ignore[return-value]
+            return async_wrapper
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -244,7 +268,7 @@ def trace(
             return _finish(result, current_trace, elapsed_ms)
 
         wrapper.last_trace = None  # type: ignore[attr-defined]
-        return wrapper  # type: ignore[return-value]
+        return wrapper
 
     if fn is not None:
         # Called as @trace without parentheses
@@ -254,8 +278,15 @@ def trace(
     return decorator
 
 
+# Async must be listed first; mypy sees the sync overload as overlapping.
 @overload
-def record(fn: Callable[..., Any]) -> Callable[..., Any]: ...
+def record(  # type: ignore[overload-overlap]
+    fn: Callable[P, Awaitable[R]],
+) -> Callable[P, Awaitable[tuple[R, Trace]]]: ...
+
+
+@overload
+def record(fn: Callable[P, R]) -> Callable[P, tuple[R, Trace]]: ...
 
 
 @overload
@@ -270,7 +301,7 @@ def record(
     enabled: bool = True,
     render: bool = False,
     on_trace: Callable[[Trace], None] | None = None,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+) -> _RecordDecorator: ...
 
 
 def record(
