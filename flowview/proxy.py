@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import inspect
 import time
 import warnings
 from dataclasses import dataclass
@@ -28,6 +30,24 @@ _GROUPBY_METHODS = frozenset({"group_by", "group_by_dynamic", "rolling"})
 
 #: GroupBy methods that produce a frame and therefore need tracing.
 _GROUPBY_TERMINALS = ("agg", "head", "tail", "map_groups")
+
+#: ``collect()`` keyword arguments that ``pl.collect_all()`` also accepts.
+_COLLECT_ALL_KWARGS = frozenset(
+    {
+        "type_coercion",
+        "predicate_pushdown",
+        "projection_pushdown",
+        "simplify_expression",
+        "no_optimization",
+        "slice_pushdown",
+        "comm_subplan_elim",
+        "comm_subexpr_elim",
+        "cluster_with_columns",
+        "collapse_joins",
+        "optimizations",
+        "engine",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -110,6 +130,7 @@ class _BaseTracedFrame:
         method_name: str,
         step_name: str,
         elapsed_ms: float,
+        call_kwargs: dict[str, Any] | None = None,
     ) -> Any:
         raise NotImplementedError
 
@@ -126,10 +147,29 @@ class _BaseTracedFrame:
 
             start = time.perf_counter()
             result = method(*clean_args, **clean_kwargs)
-            elapsed_ms = (time.perf_counter() - start) * 1000
 
+            if inspect.isawaitable(result):
+                # e.g. LazyFrame.collect_async(): the work happens on await.
+                async def await_result() -> Any:
+                    await_start = time.perf_counter()
+                    resolved = await result
+                    elapsed_ms = (time.perf_counter() - await_start) * 1000
+                    step_name = _summarize_step(method_name, clean_args, clean_kwargs)
+                    return proxy._wrap_result(
+                        resolved,
+                        method_name,
+                        step_name,
+                        elapsed_ms,
+                        clean_kwargs,
+                    )
+
+                return await_result()
+
+            elapsed_ms = (time.perf_counter() - start) * 1000
             step_name = _summarize_step(method_name, clean_args, clean_kwargs)
-            return proxy._wrap_result(result, method_name, step_name, elapsed_ms)
+            return proxy._wrap_result(
+                result, method_name, step_name, elapsed_ms, clean_kwargs
+            )
 
         return wrapper
 
@@ -142,14 +182,16 @@ class _BaseTracedFrame:
         proxy = self
 
         def wrapper(function: Any, *args: Any, **kwargs: Any) -> Any:
-            step_name = getattr(function, "__name__", str(function))
+            step_name = _callable_name(function)
             clean_args, clean_kwargs = _clean_call_args(args, kwargs)
 
             start = time.perf_counter()
             result = function(proxy._frame, *clean_args, **clean_kwargs)
             elapsed_ms = (time.perf_counter() - start) * 1000
 
-            return proxy._wrap_result(result, step_name, step_name, elapsed_ms)
+            return proxy._wrap_result(
+                result, step_name, step_name, elapsed_ms, clean_kwargs
+            )
 
         return wrapper
 
@@ -202,7 +244,11 @@ class TracedDataFrame(_BaseTracedFrame):
         return item in self._frame
 
     def __getitem__(self, key: Any) -> Any:
-        return self._frame[key]
+        start = time.perf_counter()
+        result = self._frame[key]
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        step_name = _truncate(f"__getitem__({_format_getitem_key(key)})")
+        return self._wrap_result(result, "__getitem__", step_name, elapsed_ms)
 
     def _wrap_result(
         self,
@@ -210,6 +256,7 @@ class TracedDataFrame(_BaseTracedFrame):
         method_name: str,
         step_name: str,
         elapsed_ms: float,
+        call_kwargs: dict[str, Any] | None = None,
     ) -> Any:
         """Record *result* if it is a frame and wrap it back into a proxy."""
         if isinstance(result, pl.DataFrame):
@@ -270,6 +317,7 @@ class TracedLazyFrame(_BaseTracedFrame):
         method_name: str,
         step_name: str,
         elapsed_ms: float,
+        call_kwargs: dict[str, Any] | None = None,
     ) -> Any:
         """Accumulate lazy ops, or record steps once the plan is collected."""
         if isinstance(result, pl.LazyFrame):
@@ -287,7 +335,7 @@ class TracedLazyFrame(_BaseTracedFrame):
             if self._lazy_steps and self._pending:
                 # Every pending op becomes its own step; the last one is the
                 # plan we just collected, so it carries the real timing.
-                self._record_intermediate_steps(self._pending[:-1])
+                self._record_intermediate_steps(self._pending[:-1], call_kwargs or {})
                 final_name = self._pending[-1].label
             else:
                 final_name = _lazy_step_name(step_name, self._pending)
@@ -303,12 +351,21 @@ class TracedLazyFrame(_BaseTracedFrame):
 
         return result
 
-    def _record_intermediate_steps(self, pending: tuple[_LazyOp, ...]) -> None:
+    def _record_intermediate_steps(
+        self,
+        pending: tuple[_LazyOp, ...],
+        collect_kwargs: dict[str, Any],
+    ) -> None:
         """Collect the pending plans so each lazy op becomes its own step."""
         if not pending:
             return
+        kwargs = {
+            key: value
+            for key, value in collect_kwargs.items()
+            if key in _COLLECT_ALL_KWARGS
+        }
         try:
-            frames = pl.collect_all([op.frame for op in pending])
+            frames = pl.collect_all([op.frame for op in pending], **kwargs)
         except Exception as e:  # pragma: no cover - depends on the user's plan
             warnings.warn(
                 f"flowview: could not collect intermediate lazy steps: {e}",
@@ -344,6 +401,26 @@ def unwrap(obj: Any) -> Any:
     if type(obj) is TracedLazyFrame:
         return object.__getattribute__(obj, "_frame")
     return obj
+
+
+def _format_getitem_key(key: Any) -> str:
+    """Format a ``df[...]`` key for a step name (``df[:5]`` -> ``:5``)."""
+    if isinstance(key, slice):
+        start = "" if key.start is None else str(key.start)
+        stop = "" if key.stop is None else str(key.stop)
+        step = "" if key.step is None else f":{key.step}"
+        return f"{start}:{stop}{step}"
+    return _safe_repr(key)
+
+
+def _callable_name(function: Any) -> str:
+    """Best-effort readable name for a callable used with ``.pipe()``."""
+    if isinstance(function, functools.partial):
+        return _callable_name(function.func)
+    name = getattr(function, "__name__", None)
+    if name:
+        return str(name)
+    return str(function)
 
 
 def _clean_call_args(

@@ -1,5 +1,7 @@
 """Tests for flowview.proxy — TracedDataFrame proxy wrapper."""
 
+import functools
+
 import polars as pl
 import pytest
 
@@ -154,6 +156,37 @@ class TestPolarsInterop:
     def test_bool_matches_polars(self, traced: TracedDataFrame):
         with pytest.raises(TypeError, match="ambiguous"):
             bool(traced)
+
+
+# ------------------------------------------------------------------
+# __getitem__
+# ------------------------------------------------------------------
+
+
+class TestGetItem:
+    def test_slice_returns_traced_frame(self, traced: TracedDataFrame):
+        result = traced[:2]
+
+        assert type(result) is TracedDataFrame
+        assert _get_trace(result).steps[0].step_name == "__getitem__(:2)"
+
+    def test_column_list_returns_traced_frame(self, traced: TracedDataFrame):
+        result = traced[["id", "price"]]
+
+        assert type(result) is TracedDataFrame
+        assert _get_trace(result).steps[0].step_name == "__getitem__(['id', 'price'])"
+
+    def test_getitem_chain_keeps_tracing(self, traced: TracedDataFrame):
+        result = traced[:2].with_columns((pl.col("price") * 2).alias("double"))
+        names = [s.step_name for s in _get_trace(result).steps]
+
+        assert names == ["__getitem__(:2)", "with_columns(double)"]
+
+    def test_series_selection_is_not_a_step(self, traced: TracedDataFrame):
+        result = traced["id"]
+
+        assert type(result) is pl.Series
+        assert _get_trace(traced).steps == []
 
 
 # ------------------------------------------------------------------
@@ -567,6 +600,16 @@ class TestPipeHandling:
 
         assert len(trace.steps) == 1
         assert trace.steps[0].row_count == 2
+
+    def test_pipe_with_partial_uses_inner_name(self, traced: TracedDataFrame):
+        def add_price(df: pl.DataFrame, amount: int) -> pl.DataFrame:
+            return df.with_columns(pl.col("price") + amount)
+
+        result = traced.pipe(functools.partial(add_price, amount=5))
+        trace = _get_trace(result)
+
+        assert len(trace.steps) == 1
+        assert trace.steps[0].step_name == "add_price"
 
     def test_pipe_returns_proxy(self, traced: TracedDataFrame):
         result = traced.pipe(lambda df: df.head(3))

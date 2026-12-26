@@ -94,6 +94,7 @@ def process(df: pl.DataFrame) -> pl.DataFrame:
 ```
 
 A `pl.LazyFrame` passed straight into the decorated function is traced as well.
+`collect_async()` is supported too: the step is recorded when the coroutine is awaited.
 
 ## Supported Operations
 
@@ -121,7 +122,8 @@ flowview traces any DataFrame or LazyFrame method that returns a new frame. Thes
 | `group_by(cols).head(n)` / `.map_groups(fn)` | `group_by(category).head(1)` |
 | `rolling(...)` / `group_by_dynamic(...)` | `rolling(ts).agg(moving_total)` |
 | `sql(query)` | `sql(SELECT id FROM self)` |
-| `pipe(fn)` | uses the function name, e.g. `clean_data` |
+| `df[:n]` / `df[[cols]]` | `__getitem__(:10)` / `__getitem__(['id', 'price'])` |
+| `pipe(fn)` | uses the function name, e.g. `clean_data` (also `functools.partial`) |
 
 GroupBy shortcuts (`.sum()`, `.len()`, `.mean()`, ...) delegate to `.agg()` internally, so they are traced too. Any other method is traced with a fallback name like `transpose('tags')`.
 

@@ -1,5 +1,7 @@
 """Tests for LazyFrame tracing — flowview.proxy.TracedLazyFrame."""
 
+import asyncio
+
 import polars as pl
 import pytest
 
@@ -97,6 +99,35 @@ class TestLazyCollect:
         assert trace.steps[0].step_name == "collect(group_by.agg)"
         assert trace.steps[0].row_count == 3
 
+    def test_collect_async_records_step(self, sample_df: pl.DataFrame):
+        @fv.record
+        async def pipeline(df: pl.DataFrame) -> pl.DataFrame:
+            return await df.lazy().filter(pl.col("value") > 2).collect_async()
+
+        result, trace = asyncio.run(pipeline(sample_df))
+
+        assert type(result) is pl.DataFrame
+        assert result.height == 3
+        assert [s.step_name for s in trace.steps] == ["collect_async(filter)"]
+        assert trace.steps[0].lazy is True
+
+    def test_collect_async_lazy_steps(self, sample_df: pl.DataFrame):
+        @fv.record(lazy_steps=True)
+        async def pipeline(df: pl.DataFrame) -> pl.DataFrame:
+            return await (
+                df.lazy()
+                .filter(pl.col("value") > 1)
+                .with_columns((pl.col("value") * 2).alias("double"))
+                .collect_async()
+            )
+
+        _, trace = asyncio.run(pipeline(sample_df))
+
+        assert [s.step_name for s in trace.steps] == [
+            'filter((col("value")) > (1))',
+            "with_columns(double)",
+        ]
+
     def test_lazy_pipe(self, traced: TracedDataFrame):
         def only_big(lf: pl.LazyFrame) -> pl.LazyFrame:
             return lf.filter(pl.col("value") > 3)
@@ -146,6 +177,35 @@ class TestLazySteps:
 
         _, trace = pipeline(sample_df)
         assert len(trace.steps) == 1
+
+    def test_lazy_steps_forwards_collect_engine(
+        self, sample_df: pl.DataFrame, monkeypatch: pytest.MonkeyPatch
+    ):
+        seen: dict[str, object] = {}
+        real_collect_all = pl.collect_all
+
+        def spy(frames: object, **kwargs: object) -> object:
+            seen.update(kwargs)
+            return real_collect_all(frames, **kwargs)
+
+        monkeypatch.setattr("flowview.proxy.pl.collect_all", spy)
+
+        @fv.record(lazy_steps=True)
+        def pipeline(df: pl.DataFrame) -> pl.DataFrame:
+            return (
+                df.lazy()
+                .filter(pl.col("value") > 1)
+                .with_columns((pl.col("value") * 2).alias("double"))
+                .collect(engine="streaming")
+            )
+
+        _, trace = pipeline(sample_df)
+
+        assert seen["engine"] == "streaming"
+        assert [s.step_name for s in trace.steps] == [
+            'filter((col("value")) > (1))',
+            "with_columns(double)",
+        ]
 
 
 class TestLazyInput:
