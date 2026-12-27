@@ -1,6 +1,7 @@
 """Tests for LazyFrame tracing — flowview.proxy.TracedLazyFrame."""
 
 import asyncio
+import warnings
 
 import polars as pl
 import pytest
@@ -134,6 +135,91 @@ class TestLazyCollect:
 
         result = traced.lazy().pipe(only_big).collect()
         assert _trace_of(result).steps[0].step_name == "collect(only_big)"
+
+
+class TestLazyMaterializers:
+    def test_describe_keeps_own_step_name(self, sample_df: pl.DataFrame):
+        @fv.record(lazy_steps=True)
+        def pipeline(df: pl.DataFrame) -> pl.DataFrame:
+            return df.lazy().filter(pl.col("value") > 1).describe()
+
+        _, trace = pipeline(sample_df)
+
+        assert [s.step_name for s in trace.steps] == [
+            'filter((col("value")) > (1))',
+            "describe",
+        ]
+        assert trace.steps[-1].row_count == 9
+
+    def test_pipe_materializer_keeps_function_name(self, sample_df: pl.DataFrame):
+        @fv.record(lazy_steps=True)
+        def pipeline(df: pl.DataFrame) -> pl.DataFrame:
+            return df.lazy().filter(pl.col("value") > 1).pipe(lambda lf: lf.collect())
+
+        _, trace = pipeline(sample_df)
+
+        assert [s.step_name for s in trace.steps] == [
+            'filter((col("value")) > (1))',
+            "<lambda>",
+        ]
+
+    def test_pipe_kwargs_are_not_forwarded_to_collect_all(
+        self, sample_df: pl.DataFrame, monkeypatch: pytest.MonkeyPatch
+    ):
+        seen: dict[str, object] = {}
+        real_collect_all = pl.collect_all
+
+        def spy(frames: object, **kwargs: object) -> object:
+            seen.update(kwargs)
+            return real_collect_all(frames, **kwargs)
+
+        monkeypatch.setattr("flowview.proxy.pl.collect_all", spy)
+
+        @fv.record(lazy_steps=True)
+        def pipeline(df: pl.DataFrame) -> pl.DataFrame:
+            return (
+                df.lazy()
+                .filter(pl.col("value") > 1)
+                .pipe(lambda lf, engine=None: lf.collect(), engine="streaming")
+            )
+
+        _, trace = pipeline(sample_df)
+
+        assert seen == {}
+        assert [s.step_name for s in trace.steps] == [
+            'filter((col("value")) > (1))',
+            "<lambda>",
+        ]
+
+
+class TestLazyDunders:
+    def test_bool_matches_polars(self, traced: TracedDataFrame):
+        with pytest.raises(TypeError, match="ambiguous"):
+            bool(traced.lazy())
+
+    def test_lazy_groupby_proxy_is_transparent(self, traced: TracedDataFrame):
+        from polars.lazyframe.group_by import LazyGroupBy
+
+        gb = traced.lazy().group_by("cat")
+
+        assert isinstance(gb, LazyGroupBy)
+
+    def test_getitem_returns_traced_lazyframe(self, traced: TracedDataFrame):
+        result = traced.lazy()[:2]
+
+        assert type(result) is TracedLazyFrame
+
+    def test_contains_delegates(self, traced: TracedDataFrame):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            assert "cat" in traced.lazy()
+            assert "missing" not in traced.lazy()
+
+    def test_lazy_ops_do_not_retain_plans_by_default(self, traced: TracedDataFrame):
+        lf = traced.lazy().filter(pl.col("value") > 1)
+        pending = object.__getattribute__(lf, "_pending")
+
+        assert pending[-1].frame is None
 
 
 class TestLazySteps:

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
-import functools
+import asyncio
 import inspect
 import time
 import warnings
@@ -11,16 +10,17 @@ from dataclasses import dataclass
 from typing import Any
 
 import polars as pl
+from polars.dataframe.group_by import GroupBy
+from polars.lazyframe.group_by import LazyGroupBy
 
 from flowview.collector import capture_snapshot
 from flowview.models import StepSnapshot, Trace
 from flowview.summarizer import (
-    _join_names,
+    _callable_name,
     _safe_repr,
-    _safe_repr_expr,
-    _strip_brackets,
     _summarize_groupby,
     _summarize_groupby_terminal,
+    _summarize_predicates,
     _summarize_step,
     _truncate,
 )
@@ -28,8 +28,8 @@ from flowview.summarizer import (
 #: Methods that return a GroupBy-like object instead of a frame.
 _GROUPBY_METHODS = frozenset({"group_by", "group_by_dynamic", "rolling"})
 
-#: GroupBy methods that produce a frame and therefore need tracing.
-_GROUPBY_TERMINALS = ("agg", "head", "tail", "map_groups")
+#: Concrete Polars GroupBy types (used for ``isinstance`` checks).
+_GROUPBY_TYPES = (GroupBy, LazyGroupBy)
 
 #: ``collect()`` keyword arguments that ``pl.collect_all()`` also accepts.
 _COLLECT_ALL_KWARGS = frozenset(
@@ -56,7 +56,7 @@ class _LazyOp:
 
     method: str  # bare method name, e.g. "filter"
     label: str  # full summary, e.g. 'filter(col("a") > 0)'
-    frame: pl.LazyFrame  # the plan up to and including this operation
+    frame: pl.LazyFrame | None = None  # only kept when lazy_steps=True
 
 
 class _BaseTracedFrame:
@@ -106,6 +106,28 @@ class _BaseTracedFrame:
     def __str__(self) -> str:
         return str(self._frame)
 
+    def __bool__(self) -> bool:
+        # Match Polars: ``bool(df)`` / ``bool(lf)`` are ambiguous and raise.
+        return bool(self._frame)
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self._frame
+
+    def __eq__(self, other: Any) -> Any:
+        return self._frame == unwrap(other)
+
+    def __ne__(self, other: Any) -> Any:
+        return self._frame != unwrap(other)
+
+    def __getitem__(self, key: Any) -> Any:
+        start = time.perf_counter()
+        result = self._frame[key]
+        if not isinstance(result, (pl.DataFrame, pl.LazyFrame)):
+            return result
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        step_name = _truncate(f"__getitem__({_format_getitem_key(key)})")
+        return self._wrap_result(result, "__getitem__", step_name, elapsed_ms)
+
     # ------------------------------------------------------------------
     # Core interception
     # ------------------------------------------------------------------
@@ -134,6 +156,39 @@ class _BaseTracedFrame:
     ) -> Any:
         raise NotImplementedError
 
+    async def _wrap_result_async(
+        self,
+        result: Any,
+        method_name: str,
+        step_name: str,
+        elapsed_ms: float,
+        call_kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        """Async counterpart of :meth:`_wrap_result` for awaited results."""
+        return self._wrap_result(
+            result, method_name, step_name, elapsed_ms, call_kwargs
+        )
+
+    def _wrap_awaitable(
+        self,
+        awaitable: Any,
+        method_name: str,
+        step_name: str,
+        start: float,
+        call_kwargs: dict[str, Any] | None,
+    ) -> Any:
+        """Wrap an awaitable result so tracing resumes when it is awaited."""
+        proxy = self
+
+        async def await_result() -> Any:
+            resolved = await awaitable
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            return await proxy._wrap_result_async(
+                resolved, method_name, step_name, elapsed_ms, call_kwargs
+            )
+
+        return await_result()
+
     # ------------------------------------------------------------------
     # Generic method wrapper
     # ------------------------------------------------------------------
@@ -149,21 +204,14 @@ class _BaseTracedFrame:
             result = method(*clean_args, **clean_kwargs)
 
             if inspect.isawaitable(result):
-                # e.g. LazyFrame.collect_async(): the work happens on await.
-                async def await_result() -> Any:
-                    await_start = time.perf_counter()
-                    resolved = await result
-                    elapsed_ms = (time.perf_counter() - await_start) * 1000
-                    step_name = _summarize_step(method_name, clean_args, clean_kwargs)
-                    return proxy._wrap_result(
-                        resolved,
-                        method_name,
-                        step_name,
-                        elapsed_ms,
-                        clean_kwargs,
-                    )
+                # e.g. LazyFrame.collect_async(): work starts at call time.
+                step_name = _summarize_step(method_name, clean_args, clean_kwargs)
+                return proxy._wrap_awaitable(
+                    result, method_name, step_name, start, clean_kwargs
+                )
 
-                return await_result()
+            if not isinstance(result, (pl.DataFrame, pl.LazyFrame)):
+                return result
 
             elapsed_ms = (time.perf_counter() - start) * 1000
             step_name = _summarize_step(method_name, clean_args, clean_kwargs)
@@ -187,11 +235,15 @@ class _BaseTracedFrame:
 
             start = time.perf_counter()
             result = function(proxy._frame, *clean_args, **clean_kwargs)
-            elapsed_ms = (time.perf_counter() - start) * 1000
 
-            return proxy._wrap_result(
-                result, step_name, step_name, elapsed_ms, clean_kwargs
-            )
+            if inspect.isawaitable(result):
+                return proxy._wrap_awaitable(result, step_name, step_name, start, None)
+
+            if not isinstance(result, (pl.DataFrame, pl.LazyFrame)):
+                return result
+
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            return proxy._wrap_result(result, step_name, step_name, elapsed_ms)
 
         return wrapper
 
@@ -204,12 +256,10 @@ class _BaseTracedFrame:
         proxy = self
 
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            start = time.perf_counter()
-            gb_result = method(*args, **kwargs)
-            label = _summarize_groupby(method_name, args, kwargs)
-            return _patch_groupby(
-                gb_result, method_name, label, start, proxy._wrap_result
-            )
+            clean_args, clean_kwargs = _clean_call_args(args, kwargs)
+            gb_result = method(*clean_args, **clean_kwargs)
+            label = _summarize_groupby(method_name, clean_args, clean_kwargs)
+            return _TracedGroupBy(gb_result, proxy, label)
 
         return wrapper
 
@@ -232,23 +282,8 @@ class TracedDataFrame(_BaseTracedFrame):
     def __len__(self) -> int:
         return len(self._frame)
 
-    def __bool__(self) -> bool:
-        # Match Polars: ``bool(df)`` is ambiguous and must raise, so traced
-        # and untraced code behave identically.
-        return bool(self._frame)
-
     def __iter__(self) -> Any:
         return iter(self._frame)
-
-    def __contains__(self, item: Any) -> bool:
-        return item in self._frame
-
-    def __getitem__(self, key: Any) -> Any:
-        start = time.perf_counter()
-        result = self._frame[key]
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        step_name = _truncate(f"__getitem__({_format_getitem_key(key)})")
-        return self._wrap_result(result, "__getitem__", step_name, elapsed_ms)
 
     def _wrap_result(
         self,
@@ -327,18 +362,22 @@ class TracedLazyFrame(_BaseTracedFrame):
                 self._trace,
                 self._sample_rows,
                 self._lazy_steps,
-                (*self._pending, _LazyOp(method_name, step_name, lf)),
+                (
+                    *self._pending,
+                    _LazyOp(
+                        method_name,
+                        step_name,
+                        lf if self._lazy_steps else None,
+                    ),
+                ),
             )
 
         if isinstance(result, pl.DataFrame):
             df = unwrap(result)
-            if self._lazy_steps and self._pending:
-                # Every pending op becomes its own step; the last one is the
-                # plan we just collected, so it carries the real timing.
-                self._record_intermediate_steps(self._pending[:-1], call_kwargs or {})
-                final_name = self._pending[-1].label
-            else:
-                final_name = _lazy_step_name(step_name, self._pending)
+            pending, final_name, collect_kwargs = self._materializer_steps(
+                method_name, step_name, call_kwargs
+            )
+            self._record_intermediate_steps(pending, collect_kwargs)
             _record_step(
                 self._trace,
                 df,
@@ -351,6 +390,55 @@ class TracedLazyFrame(_BaseTracedFrame):
 
         return result
 
+    async def _wrap_result_async(
+        self,
+        result: Any,
+        method_name: str,
+        step_name: str,
+        elapsed_ms: float,
+        call_kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        """Async materialization path; intermediate plans run off-thread."""
+        if not isinstance(result, pl.DataFrame):
+            return self._wrap_result(
+                result, method_name, step_name, elapsed_ms, call_kwargs
+            )
+
+        df = unwrap(result)
+        pending, final_name, collect_kwargs = self._materializer_steps(
+            method_name, step_name, call_kwargs
+        )
+        await self._arecord_intermediate_steps(pending, collect_kwargs)
+        _record_step(
+            self._trace,
+            df,
+            step_name=final_name,
+            elapsed_ms=elapsed_ms,
+            sample_rows=self._sample_rows,
+            lazy=True,
+        )
+        return TracedDataFrame(df, self._trace, self._sample_rows, self._lazy_steps)
+
+    def _materializer_steps(
+        self,
+        method_name: str,
+        step_name: str,
+        call_kwargs: dict[str, Any] | None,
+    ) -> tuple[tuple[_LazyOp, ...], str, dict[str, Any]]:
+        """Split a materializing call into intermediate steps and a final name."""
+        if method_name in {"collect", "collect_async"}:
+            if self._lazy_steps and self._pending:
+                # The last pending op is the plan that was just collected, so
+                # it carries the real timing.
+                return self._pending[:-1], self._pending[-1].label, call_kwargs or {}
+            return (), _lazy_step_name(step_name, self._pending), {}
+
+        # describe(), fetch(), pipe(), ... execute the plan but are not the
+        # collect() the user wrote; keep their own name for the result.
+        if self._lazy_steps and self._pending:
+            return self._pending, step_name, {}
+        return (), _lazy_step_name(step_name, self._pending), {}
+
     def _record_intermediate_steps(
         self,
         pending: tuple[_LazyOp, ...],
@@ -359,13 +447,14 @@ class TracedLazyFrame(_BaseTracedFrame):
         """Collect the pending plans so each lazy op becomes its own step."""
         if not pending:
             return
-        kwargs = {
-            key: value
-            for key, value in collect_kwargs.items()
-            if key in _COLLECT_ALL_KWARGS
-        }
+        frames_to_collect = [op.frame for op in pending]
+        if any(frame is None for frame in frames_to_collect):
+            return
         try:
-            frames = pl.collect_all([op.frame for op in pending], **kwargs)
+            frames = pl.collect_all(
+                [frame for frame in frames_to_collect if frame is not None],
+                **_collect_all_kwargs(collect_kwargs),
+            )
         except Exception as e:  # pragma: no cover - depends on the user's plan
             warnings.warn(
                 f"flowview: could not collect intermediate lazy steps: {e}",
@@ -374,6 +463,40 @@ class TracedLazyFrame(_BaseTracedFrame):
             )
             return
 
+        self._record_collected_frames(pending, frames)
+
+    async def _arecord_intermediate_steps(
+        self,
+        pending: tuple[_LazyOp, ...],
+        collect_kwargs: dict[str, Any],
+    ) -> None:
+        """Async version of :meth:`_record_intermediate_steps`."""
+        if not pending:
+            return
+        frames_to_collect = [op.frame for op in pending]
+        if any(frame is None for frame in frames_to_collect):
+            return
+        lazy_frames = [frame for frame in frames_to_collect if frame is not None]
+        kwargs = _collect_all_kwargs(collect_kwargs)
+        try:
+            frames = await asyncio.to_thread(
+                lambda: pl.collect_all(lazy_frames, **kwargs)
+            )
+        except Exception as e:  # pragma: no cover - depends on the user's plan
+            warnings.warn(
+                f"flowview: could not collect intermediate lazy steps: {e}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return
+
+        self._record_collected_frames(pending, frames)
+
+    def _record_collected_frames(
+        self,
+        pending: tuple[_LazyOp, ...],
+        frames: list[pl.DataFrame],
+    ) -> None:
         for op, frame in zip(pending, frames, strict=True):
             _record_step(
                 self._trace,
@@ -383,6 +506,87 @@ class TracedLazyFrame(_BaseTracedFrame):
                 sample_rows=self._sample_rows,
                 lazy=True,
             )
+
+
+class _TracedGroupBy:
+    """Proxy for Polars ``GroupBy``/``LazyGroupBy`` objects.
+
+    Avoids mutating Polars' own objects: frame-producing methods are traced
+    through the parent frame proxy, and ``having()`` returns a new
+    ``_TracedGroupBy`` with the predicate appended to the label.
+    """
+
+    def __init__(self, gb: Any, parent: _BaseTracedFrame, label: str) -> None:
+        object.__setattr__(self, "_gb", gb)
+        object.__setattr__(self, "_parent", parent)
+        object.__setattr__(self, "_label", label)
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        """Keep ``isinstance(proxy, GroupBy)`` working."""
+        return type(self._gb)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("TracedGroupBy does not support attribute assignment.")
+
+    def __repr__(self) -> str:
+        return repr(self._gb)
+
+    def __str__(self) -> str:
+        return str(self._gb)
+
+    def __iter__(self) -> Any:
+        return iter(self._gb)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._gb, name)
+
+        if not callable(attr):
+            return attr
+
+        if name == "having":
+            return self._make_having_wrapper(attr)
+
+        return self._make_terminal_wrapper(name, attr)
+
+    def _make_having_wrapper(self, method: Any) -> Any:
+        parent = self._parent
+        label = self._label
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            clean_args, clean_kwargs = _clean_call_args(args, kwargs)
+            new_gb = method(*clean_args, **clean_kwargs)
+            predicate = _summarize_predicates(clean_args, clean_kwargs)
+            suffix = f".having({predicate})" if predicate else ".having"
+            return _TracedGroupBy(new_gb, parent, label + suffix)
+
+        return wrapper
+
+    def _make_terminal_wrapper(self, method_name: str, method: Any) -> Any:
+        parent = self._parent
+        label = self._label
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            clean_args, clean_kwargs = _clean_call_args(args, kwargs)
+            start = time.perf_counter()
+            result = method(*clean_args, **clean_kwargs)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+
+            if isinstance(result, (pl.DataFrame, pl.LazyFrame)):
+                step_name = _summarize_groupby_terminal(
+                    label, method_name, clean_args, clean_kwargs
+                )
+                return parent._wrap_result(
+                    result,
+                    f"group_by.{method_name}",
+                    step_name,
+                    elapsed_ms,
+                )
+            if isinstance(result, _GROUPBY_TYPES):
+                return _TracedGroupBy(result, parent, label)
+            return result
+
+        return wrapper
 
 
 # ------------------------------------------------------------------
@@ -410,17 +614,18 @@ def _format_getitem_key(key: Any) -> str:
         stop = "" if key.stop is None else str(key.stop)
         step = "" if key.step is None else f":{key.step}"
         return f"{start}:{stop}{step}"
+    if isinstance(key, tuple):
+        return f"({', '.join(_format_getitem_key(item) for item in key)})"
     return _safe_repr(key)
 
 
-def _callable_name(function: Any) -> str:
-    """Best-effort readable name for a callable used with ``.pipe()``."""
-    if isinstance(function, functools.partial):
-        return _callable_name(function.func)
-    name = getattr(function, "__name__", None)
-    if name:
-        return str(name)
-    return str(function)
+def _collect_all_kwargs(collect_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Keep only kwargs accepted by ``pl.collect_all``."""
+    return {
+        key: value
+        for key, value in collect_kwargs.items()
+        if key in _COLLECT_ALL_KWARGS
+    }
 
 
 def _clean_call_args(
@@ -459,70 +664,6 @@ def _get_previous(trace: Trace) -> StepSnapshot | None:
     if trace.input_snapshot:
         return trace.input_snapshot
     return None
-
-
-def _patch_groupby(
-    gb: Any,
-    method_name: str,
-    label: str,
-    start: float,
-    wrap_result: Any,
-) -> Any:
-    """Patch the frame-producing methods of a GroupBy object for tracing.
-
-    Covers ``agg`` (and therefore every shortcut such as ``.sum()`` or
-    ``.len()``, which delegate to it), ``head``/``tail``/``map_groups``
-    which bypass ``agg``, and ``having`` which returns a *new* GroupBy.
-    """
-    for terminal in _GROUPBY_TERMINALS:
-        original = getattr(gb, terminal, None)
-        if original is None:
-            continue
-        traced = _make_groupby_terminal(
-            original, method_name, terminal, label, start, wrap_result
-        )
-        with contextlib.suppress(AttributeError):  # defensive: read-only attrs
-            setattr(gb, terminal, traced)
-
-    original_having = getattr(gb, "having", None)
-    if original_having is not None:
-
-        def traced_having(*args: Any, **kwargs: Any) -> Any:
-            new_gb = original_having(*args, **kwargs)
-            parts = [_strip_brackets(_safe_repr_expr(a)) for a in args]
-            parts += [f"{k}={_safe_repr(v, 20)}" for k, v in kwargs.items()]
-            predicate = _join_names(parts)
-            suffix = f".having({predicate})" if predicate else ".having"
-            return _patch_groupby(
-                new_gb, method_name, label + suffix, start, wrap_result
-            )
-
-        with contextlib.suppress(AttributeError):  # defensive: read-only attrs
-            gb.having = traced_having
-
-    return gb
-
-
-def _make_groupby_terminal(
-    original: Any,
-    method_name: str,
-    terminal: str,
-    label: str,
-    start: float,
-    wrap_result: Any,
-) -> Any:
-    """Build a traced replacement for one frame-producing GroupBy method."""
-
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        clean_args, clean_kwargs = _clean_call_args(args, kwargs)
-        result = original(*clean_args, **clean_kwargs)
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        step_name = _summarize_groupby_terminal(
-            label, terminal, clean_args, clean_kwargs
-        )
-        return wrap_result(result, f"{method_name}.{terminal}", step_name, elapsed_ms)
-
-    return wrapper
 
 
 def _lazy_step_name(method_name: str, pending: tuple[_LazyOp, ...]) -> str:

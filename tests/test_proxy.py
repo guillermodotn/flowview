@@ -157,6 +157,19 @@ class TestPolarsInterop:
         with pytest.raises(TypeError, match="ambiguous"):
             bool(traced)
 
+    def test_equality_matches_polars(self, traced: TracedDataFrame):
+        other = TracedDataFrame(
+            traced._frame.with_columns(pl.col("price") * 2),
+            _get_trace(traced),
+        )
+
+        eq = traced == other
+        ne = traced != other
+
+        assert type(eq) is pl.DataFrame
+        assert type(ne) is pl.DataFrame
+        assert eq["price"].to_list() == [False, False, False, False, False]
+
 
 # ------------------------------------------------------------------
 # __getitem__
@@ -680,6 +693,20 @@ class TestGroupByHandling:
         assert type(result) is TracedDataFrame
         assert isinstance(result, pl.DataFrame)
 
+    def test_groupby_proxy_is_transparent_and_does_not_mutate(
+        self, traced: TracedDataFrame
+    ):
+        from polars.dataframe.group_by import GroupBy
+
+        gb = traced.group_by("category")
+        assert isinstance(gb, GroupBy)
+
+        real_gb = object.__getattribute__(gb, "_gb")
+        original_agg = real_gb.agg
+        gb.agg(pl.col("price").sum())
+
+        assert real_gb.agg == original_agg
+
     def test_groupby_agg_data_correct(self, traced: TracedDataFrame):
         result = traced.group_by("category").agg(
             pl.col("price").sum().alias("total_price")
@@ -789,7 +816,7 @@ class TestGroupByVariants:
         """Shortcuts such as .len() delegate to the patched .agg()."""
         result = traced.group_by("category").len()
         step = _get_trace(result).steps[0]
-        assert step.step_name == "group_by(category).agg(len)"
+        assert step.step_name == "group_by(category).len()"
 
     def test_having_keeps_tracing(self, traced: TracedDataFrame):
         """polars 1.x .having() returns a new GroupBy — it must stay patched."""
@@ -905,3 +932,12 @@ class TestModernMethods:
         )
         step = _get_trace(result).steps[0]
         assert step.step_name == "group_by(category).having((len()) > (2)).agg(price)"
+
+    def test_having_accepts_list_of_predicates(self, traced: TracedDataFrame):
+        result = (
+            traced.group_by("category")
+            .having([pl.len() > 1])
+            .agg(pl.col("price").sum())
+        )
+        step = _get_trace(result).steps[0]
+        assert step.step_name == "group_by(category).having((len()) > (1)).agg(price)"

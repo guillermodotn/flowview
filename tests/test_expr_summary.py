@@ -349,6 +349,12 @@ class TestSummarizeGroupby:
             "group_by(cat).map_groups(shrink)"
         )
 
+    def test_terminal_map_groups_without_function(self):
+        label = "group_by(cat)"
+        assert _summarize_groupby_terminal(label, "map_groups", (), {}) == (
+            "group_by(cat).map_groups(fn)"
+        )
+
     def test_truncation(self):
         """Very long groupby step name is truncated."""
         cols = tuple(f"col{i}" for i in range(20))
@@ -393,6 +399,25 @@ class TestSummarizeArgumentForms:
         assert "dyn int" not in result
         assert result == 'filter((col("a")) > (1))'
 
+    def test_series_repr_is_compact(self):
+        assert _safe_repr(pl.Series("idx", [0, 2])) == "Series('idx')"
+
+    def test_long_filter_strips_outer_brackets_before_truncating(self):
+        expr = (pl.col("status") == "active") & (pl.col("price") > 100)
+        result = _summarize_step("filter", (expr,), {})
+
+        assert not result.startswith("filter([")
+        assert "dyn int" not in result
+        assert "..." in result
+
+    def test_filter_accepts_list_of_predicates(self):
+        result = _summarize_step("filter", ([pl.col("a") > 1, pl.col("b") < 2],), {})
+        assert result == 'filter((col("a")) > (1), (col("b")) < (2))'
+
+    def test_remove_accepts_list_of_predicates(self):
+        result = _summarize_step("remove", ([pl.col("a") > 1],), {})
+        assert result == 'remove((col("a")) > (1))'
+
     def test_join_positional_on_and_how(self):
         result = _summarize_step("join", (None, "id", "left"), {})
         assert result == "join(on=id, how=left)"
@@ -420,9 +445,19 @@ class TestSummarizeArgumentForms:
     def test_drop_nulls_subset(self):
         assert _summarize_step("drop_nulls", ("email",), {}) == "drop_nulls(email)"
 
+    def test_explode_columns_keyword(self):
+        assert _summarize_step("explode", (), {"columns": "tags"}) == "explode(tags)"
+
+    def test_unnest_columns_keyword(self):
+        assert _summarize_step("unnest", (), {"columns": ["meta"]}) == "unnest(meta)"
+
     def test_melt_is_summarized_as_unpivot(self):
         result = _summarize_step("melt", (), {"id_vars": "a", "value_vars": ["b"]})
         assert result == "unpivot(on=b, index=a)"
+
+    def test_melt_positional_id_vars_and_value_vars(self):
+        result = _summarize_step("melt", ("product", ["jan", "feb"]), {})
+        assert result == "unpivot(on=jan, feb, index=product)"
 
     def test_join_where_single_predicate(self):
         other = pl.DataFrame({"b": [1]})

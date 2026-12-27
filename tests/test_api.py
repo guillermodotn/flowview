@@ -1,6 +1,8 @@
 """Tests for the public API — toggles, trace capture and serialisation."""
 
 import asyncio
+import functools
+from typing import NamedTuple
 
 import polars as pl
 import pytest
@@ -290,6 +292,78 @@ class TestTraceModel:
         assert step.total_nulls == 1
         assert step.estimated_size_bytes > 0
 
+    def test_returning_schema_preserves_type(self):
+        @fv.record
+        def pipeline(df: pl.DataFrame) -> pl.Schema:
+            return df.schema
+
+        result, _ = pipeline(pl.DataFrame({"a": [1]}))
+
+        assert type(result) is pl.Schema
+        assert result.names() == ["a"]
+
+    def test_returning_namedtuple_preserves_type(self):
+        class Split(NamedTuple):
+            train: pl.DataFrame
+            test: pl.DataFrame
+
+        @fv.record
+        def pipeline(df: pl.DataFrame) -> Split:
+            return Split(df.head(1), df.tail(1))
+
+        result, _ = pipeline(pl.DataFrame({"a": [1, 2]}))
+
+        assert type(result) is Split
+        assert type(result.train) is pl.DataFrame
+        assert result.train.height == 1
+        assert result.test.height == 1
+
+    def test_nested_containers_with_proxies_are_rebuilt(self):
+        @fv.record
+        def pipeline(df: pl.DataFrame) -> dict[str, list[object]]:
+            return {"parts": [df.head(1), {"tail": df.tail(1)}]}
+
+        result, _ = pipeline(pl.DataFrame({"a": [1, 2]}))
+
+        assert type(result["parts"][0]) is pl.DataFrame
+        assert type(result["parts"][1]["tail"]) is pl.DataFrame
+
+    def test_large_plain_containers_are_returned_unchanged(self):
+        data = [{"value": i} for i in range(1000)]
+
+        @fv.record
+        def pipeline(df: pl.DataFrame) -> list[dict[str, int]]:
+            return data
+
+        result, _ = pipeline(pl.DataFrame({"a": [1]}))
+
+        assert result is data
+
+    def test_cyclic_containers_do_not_recurse(self):
+        @fv.record
+        def pipeline(df: pl.DataFrame) -> list[object]:
+            items: list[object] = [df.head(1)]
+            items.append(items)
+            return items
+
+        result, _ = pipeline(pl.DataFrame({"a": [1, 2]}))
+
+        assert type(result[0]) is pl.DataFrame
+        assert result[1] is result
+        assert result[1][0] is result[0]
+
+    def test_unaffected_siblings_keep_identity(self):
+        plain = [{"x": 1}, {"x": 2}]
+
+        @fv.record
+        def pipeline(df: pl.DataFrame) -> tuple[pl.DataFrame, list[dict[str, int]]]:
+            return df.head(1), plain
+
+        frame, data = pipeline(pl.DataFrame({"a": [1]}))[0]
+
+        assert type(frame) is pl.DataFrame
+        assert data is plain
+
     def test_snapshots_with_same_scalars_are_equal(self):
         from flowview.models import StepSnapshot
 
@@ -388,3 +462,41 @@ class TestTraceModel:
         from flowview.models import PipelineTrace
 
         assert PipelineTrace is Trace
+
+
+class TestTraceFailures:
+    def test_last_trace_keeps_partial_steps_on_error(self):
+        @fv.trace(render=False)
+        def pipeline(df: pl.DataFrame) -> pl.DataFrame:
+            return df.with_columns((pl.col("a") + 1).alias("b")).filter(
+                pl.col("missing") > 0
+            )
+
+        with pytest.raises(pl.exceptions.ColumnNotFoundError):
+            pipeline(pl.DataFrame({"a": [1]}))
+
+        assert pipeline.last_trace is not None
+        assert [s.step_name for s in pipeline.last_trace.steps] == ["with_columns(b)"]
+
+    def test_partial_callable_name_is_used(self):
+        def base(df: pl.DataFrame, n: int) -> pl.DataFrame:
+            return df.head(n)
+
+        pipeline = fv.record(functools.partial(base, n=1))
+        _, trace = pipeline(pl.DataFrame({"a": [1, 2]}))
+
+        assert trace.function_name == "base"
+
+    def test_async_pipe_is_traced(self):
+        async def add_async(df: pl.DataFrame) -> pl.DataFrame:
+            await asyncio.sleep(0)
+            return df.with_columns((pl.col("a") + 1).alias("b"))
+
+        @fv.record
+        async def pipeline(df: pl.DataFrame) -> pl.DataFrame:
+            return await df.pipe(add_async)
+
+        result, trace = asyncio.run(pipeline(pl.DataFrame({"a": [1]})))
+
+        assert type(result) is pl.DataFrame
+        assert [s.step_name for s in trace.steps] == ["add_async"]

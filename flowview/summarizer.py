@@ -6,7 +6,8 @@ The tracing proxies use these helpers to label steps, e.g.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import functools
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import polars as pl
@@ -39,10 +40,23 @@ def _truncate(s: str, max_len: int = _MAX_STEP_NAME_LEN) -> str:
     return s[: max_len - 3] + "..."
 
 
+def _callable_name(function: Any) -> str:
+    """Best-effort readable name for a callable used with ``.pipe()``."""
+    if isinstance(function, functools.partial):
+        return _callable_name(function.func)
+    name = getattr(function, "__name__", None)
+    if name:
+        return str(name)
+    return str(function)
+
+
 def _safe_repr(obj: Any, max_len: int = _MAX_ARG_LEN) -> str:
     """Return ``repr(obj)`` truncated, never raising."""
+    if isinstance(obj, pl.Series):
+        return _truncate(f"Series({obj.name!r})", max_len)
     try:
-        return _truncate(repr(obj), max_len)
+        text = repr(obj).replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        return _truncate(text, max_len)
     except Exception:
         return "?"
 
@@ -55,12 +69,12 @@ def _expr_name(expr: pl.Expr) -> str:
         name = None
     if name:
         return str(name)
-    return _strip_brackets(_safe_repr_expr(expr))
+    return _safe_repr_expr(expr)
 
 
 def _safe_repr_expr(expr: Any) -> str:
     try:
-        return _truncate(str(expr), _MAX_ARG_LEN)
+        return _truncate(_strip_brackets(str(expr)), _MAX_ARG_LEN)
     except Exception:
         return "?"
 
@@ -124,6 +138,26 @@ def _with_args(method_name: str, parts: Iterable[str]) -> str:
     return f"{method_name}({rendered})"
 
 
+def _flatten_predicates(values: Iterable[Any]) -> list[Any]:
+    """Flatten ``filter([expr1, expr2])`` style predicate arguments."""
+    predicates: list[Any] = []
+    for value in values:
+        if isinstance(value, (list, tuple)):
+            predicates.extend(_flatten_predicates(value))
+        else:
+            predicates.append(value)
+    return predicates
+
+
+def _summarize_predicates(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> str:
+    parts = [_safe_repr_expr(predicate) for predicate in _flatten_predicates(args)]
+    parts += [f"{k}={_safe_repr(v, 20)}" for k, v in kwargs.items()]
+    return _join_names(parts)
+
+
 # -- Method-specific summarizers -----------------------------------------
 
 
@@ -133,9 +167,7 @@ def _summarize_filter(
     kwargs: dict[str, Any],
 ) -> str:
     """``filter(col("status") == "active")``, ``remove(...)``."""
-    parts = [_strip_brackets(_safe_repr_expr(a)) for a in args]
-    parts += [f"{k}={_safe_repr(v, 20)}" for k, v in kwargs.items()]
-    return _with_args(method_name, parts)
+    return _with_args(method_name, [_summarize_predicates(args, kwargs)])
 
 
 def _summarize_exprs(
@@ -153,11 +185,11 @@ def _summarize_drop(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
 
 def _summarize_rename(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
     mapping = args[0] if args else kwargs.get("mapping")
-    if isinstance(mapping, dict):
+    if isinstance(mapping, Mapping):
         pairs = [f"{old}->{new}" for old, new in mapping.items()]
         return _truncate(f"rename({', '.join(pairs)})")
     if callable(mapping):
-        return f"rename({getattr(mapping, '__name__', 'fn')})"
+        return f"rename({_callable_name(mapping)})"
     return "rename"
 
 
@@ -229,7 +261,7 @@ def _summarize_join(
                 raw_preds.extend(arg)
             else:
                 raw_preds.append(arg)
-        parts.extend(_strip_brackets(_safe_repr_expr(p)) for p in raw_preds)
+        parts.extend(_safe_repr_expr(p) for p in raw_preds)
         return _with_args(method_name, parts)
 
     if method_name == "merge_sorted":
@@ -262,12 +294,28 @@ def _summarize_join(
     return _with_args(method_name, parts)
 
 
-def _summarize_unpivot(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
-    """``unpivot(on=jan, feb, index=product)`` — also covers legacy ``melt``."""
+def _summarize_unpivot(
+    method_name: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> str:
+    """``unpivot(on=jan, feb, index=product)`` — also covers legacy ``melt``.
+
+    ``melt`` takes ``(id_vars, value_vars)`` positionally, the opposite order
+    from ``unpivot(on, *, index=...)``.
+    """
     parts: list[str] = []
-    on = kwargs.get("on", args[0] if args else None)
-    index = kwargs.get("index", kwargs.get("id_vars"))
-    on_names = _flatten_names([on, kwargs.get("value_vars")])
+    if method_name == "melt":
+        index = kwargs.get("index", kwargs.get("id_vars", args[0] if args else None))
+        on = kwargs.get(
+            "on",
+            kwargs.get("value_vars", args[1] if len(args) > 1 else None),
+        )
+        on_names = _flatten_names([on])
+    else:
+        on = kwargs.get("on", args[0] if args else None)
+        index = kwargs.get("index", kwargs.get("id_vars"))
+        on_names = _flatten_names([on, kwargs.get("value_vars")])
     if on_names:
         parts.append(f"on={_join_names(on_names)}")
     index_names = _flatten_names([index])
@@ -297,14 +345,15 @@ def _summarize_columns(
     kwargs: dict[str, Any],
 ) -> str:
     """``explode(tags)``, ``drop_nulls(email)``, ``unnest(meta)``."""
-    names = _flatten_names(args) or _flatten_names([kwargs.get("subset")])
+    columns = kwargs.get("columns", kwargs.get("subset"))
+    names = _flatten_names(args) or _flatten_names([columns])
     return _with_args(method_name, names)
 
 
 def _summarize_cast(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
     """``cast(price->Float64)`` or ``cast(Float64)``."""
     target = args[0] if args else kwargs.get("dtypes")
-    if isinstance(target, dict):
+    if isinstance(target, Mapping):
         pairs = [f"{col}->{dtype}" for col, dtype in target.items()]
         return _truncate(f"cast({', '.join(pairs)})")
     if target is not None:
@@ -354,11 +403,12 @@ _SUMMARIZERS: dict[str, Any] = {
     "unique": _summarize_unique,
     "cast": _summarize_cast,
     "pivot": _summarize_pivot,
-    "unpivot": _summarize_unpivot,
-    "melt": _summarize_unpivot,
     "with_row_index": _summarize_with_row_index,
     "sql": _summarize_sql,
 }
+
+for _name in ("unpivot", "melt"):
+    _SUMMARIZERS[_name] = _bind(_summarize_unpivot, _name)
 
 for _name in ("filter", "remove"):
     _SUMMARIZERS[_name] = _bind(_summarize_filter, _name)
@@ -438,9 +488,13 @@ def _summarize_groupby_terminal(
         if terminal in ("head", "tail"):
             return _truncate(f"{label}.{_summarize_numeric(terminal, args, kwargs)}")
         if terminal == "map_groups":
-            fn = args[0] if args else None
-            name = getattr(fn, "__name__", "fn")
+            fn = args[0] if args else kwargs.get("function")
+            name = "fn" if fn is None else _callable_name(fn)
             return _truncate(f"{label}.map_groups({name})")
-        return _truncate(f"{label}.{terminal}")
+        parts = [_safe_repr(a, 20) for a in args]
+        parts += [f"{k}={_safe_repr(v, 20)}" for k, v in kwargs.items()]
+        if not parts:
+            return _truncate(f"{label}.{terminal}()")
+        return _truncate(f"{label}.{_with_args(terminal, parts)}")
     except Exception:
         return f"{label}.{terminal}"

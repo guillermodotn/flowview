@@ -125,7 +125,7 @@ flowview traces any DataFrame or LazyFrame method that returns a new frame. Thes
 | `df[:n]` / `df[[cols]]` | `__getitem__(:10)` / `__getitem__(['id', 'price'])` |
 | `pipe(fn)` | uses the function name, e.g. `clean_data` (also `functools.partial`) |
 
-GroupBy shortcuts (`.sum()`, `.len()`, `.mean()`, ...) delegate to `.agg()` internally, so they are traced too. Any other method is traced with a fallback name like `transpose('tags')`.
+GroupBy shortcuts (`.sum()`, `.len()`, `.mean()`, ...) are traced under the name you wrote, e.g. `group_by(category).len()`. Any other method is traced with a fallback name like `transpose('tags')`.
 
 ## Options
 

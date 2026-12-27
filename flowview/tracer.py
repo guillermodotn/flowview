@@ -18,6 +18,7 @@ from flowview.collector import capture_snapshot
 from flowview.models import Trace
 from flowview.proxy import TracedDataFrame, TracedLazyFrame, unwrap
 from flowview.renderer import render_trace
+from flowview.summarizer import _callable_name
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -120,7 +121,7 @@ def _build_hooks(
     def _setup(
         args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> tuple[Trace, tuple[Any, ...], dict[str, Any]]:
-        current_trace = Trace(function_name=func.__name__)
+        current_trace = Trace(function_name=_callable_name(func))
 
         input_df = _find_frame_arg(args, kwargs)
         if isinstance(input_df, pl.DataFrame):
@@ -246,10 +247,11 @@ def trace(
                     async_wrapper.last_trace = None  # type: ignore[attr-defined]
                     return await func(*args, **kwargs)
                 current_trace, new_args, new_kwargs = _setup(args, kwargs)
+                # Expose the partial trace even if the function raises.
+                async_wrapper.last_trace = current_trace  # type: ignore[attr-defined]
                 start = time.perf_counter()
                 result = await func(*new_args, **new_kwargs)
                 elapsed_ms = (time.perf_counter() - start) * 1000
-                async_wrapper.last_trace = current_trace  # type: ignore[attr-defined]
                 return _finish(result, current_trace, elapsed_ms)
 
             async_wrapper.last_trace = None  # type: ignore[attr-defined]
@@ -261,10 +263,11 @@ def trace(
                 wrapper.last_trace = None  # type: ignore[attr-defined]
                 return func(*args, **kwargs)
             current_trace, new_args, new_kwargs = _setup(args, kwargs)
+            # Expose the partial trace even if the function raises.
+            wrapper.last_trace = current_trace  # type: ignore[attr-defined]
             start = time.perf_counter()
             result = func(*new_args, **new_kwargs)
             elapsed_ms = (time.perf_counter() - start) * 1000
-            wrapper.last_trace = current_trace  # type: ignore[attr-defined]
             return _finish(result, current_trace, elapsed_ms)
 
         wrapper.last_trace = None  # type: ignore[attr-defined]
@@ -352,7 +355,7 @@ def record(
             async def async_wrapper(*args: Any, **kwargs: Any) -> tuple[Any, Trace]:
                 if not (enabled and is_enabled()):
                     return await func(*args, **kwargs), Trace(
-                        function_name=func.__name__
+                        function_name=_callable_name(func)
                     )
                 current_trace, new_args, new_kwargs = _setup(args, kwargs)
                 start = time.perf_counter()
@@ -365,7 +368,7 @@ def record(
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> tuple[Any, Trace]:
             if not (enabled and is_enabled()):
-                return func(*args, **kwargs), Trace(function_name=func.__name__)
+                return func(*args, **kwargs), Trace(function_name=_callable_name(func))
             current_trace, new_args, new_kwargs = _setup(args, kwargs)
             start = time.perf_counter()
             result = func(*new_args, **new_kwargs)
@@ -380,16 +383,95 @@ def record(
 
 
 def _unwrap_result(result: Any) -> Any:
-    """Strip flowview proxies from a return value, including containers."""
-    if isinstance(result, (TracedDataFrame, TracedLazyFrame)):
-        return unwrap(result)
-    if isinstance(result, tuple):
-        return tuple(_unwrap_result(item) for item in result)
-    if isinstance(result, list):
-        return [_unwrap_result(item) for item in result]
-    if isinstance(result, dict):
-        return {key: _unwrap_result(value) for key, value in result.items()}
-    return result
+    """Strip flowview proxies from a return value, including containers.
+
+    Containers are rebuilt only when they actually contain a proxy, so
+    unrelated data keeps its identity.  Cyclic ``list``/``dict`` containers
+    are recreated with their cycle intact, and ``pl.Schema``/``NamedTuple``
+    types are preserved.
+    """
+    proxy_containers: set[int] = set()
+    _collect_proxy_containers(result, set(), proxy_containers)
+    if not proxy_containers and not _is_proxy(result):
+        return result
+    return _unwrap_value(result, {}, proxy_containers)
+
+
+def _is_proxy(value: Any) -> bool:
+    return type(value) in (TracedDataFrame, TracedLazyFrame)
+
+
+def _is_unwrappable_container(value: Any) -> bool:
+    if type(value) in (dict, list, tuple):
+        return True
+    return isinstance(value, tuple) and hasattr(type(value), "_fields")
+
+
+def _collect_proxy_containers(
+    value: Any,
+    seen: set[int],
+    result: set[int],
+) -> bool:
+    """Mark ids of containers that (transitively) hold a proxy."""
+    if _is_proxy(value):
+        return True
+    if not _is_unwrappable_container(value):
+        return False
+    value_id = id(value)
+    if value_id in seen:
+        return value_id in result
+    seen.add(value_id)
+    items = value.values() if type(value) is dict else value
+    found = False
+    for item in items:
+        if _collect_proxy_containers(item, seen, result):
+            found = True
+    if found:
+        result.add(value_id)
+    return found
+
+
+def _unwrap_value(
+    value: Any,
+    memo: dict[int, Any],
+    proxy_containers: set[int],
+) -> Any:
+    """Rebuild only the containers marked as holding a proxy."""
+    if _is_proxy(value):
+        return unwrap(value)
+    if not _is_unwrappable_container(value):
+        return value
+
+    value_id = id(value)
+    if value_id not in proxy_containers:
+        return value
+    if value_id in memo:
+        return memo[value_id]
+
+    if type(value) is dict:
+        new_dict: dict[Any, Any] = {}
+        memo[value_id] = new_dict
+        for key, item in value.items():
+            new_dict[key] = _unwrap_value(item, memo, proxy_containers)
+        return new_dict
+
+    if type(value) is list:
+        new_list: list[Any] = []
+        memo[value_id] = new_list
+        for item in value:
+            new_list.append(_unwrap_value(item, memo, proxy_containers))
+        return new_list
+
+    # Tuples cannot be created before their children; mark the original as
+    # visited to break indirect cycles, then replace it if anything changed.
+    memo[value_id] = value
+    items = [_unwrap_value(item, memo, proxy_containers) for item in value]
+    if hasattr(type(value), "_fields"):
+        rebuilt: Any = type(value)(*items)
+    else:
+        rebuilt = type(value)(items)
+    memo[value_id] = rebuilt
+    return rebuilt
 
 
 def _find_frame_arg(
